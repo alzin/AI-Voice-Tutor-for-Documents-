@@ -1,5 +1,5 @@
 import { PreconditionFailedError } from "@/domain/errors/app-error";
-import type { FileStorage } from "@/domain/services/file-storage";
+import type { StateStore } from "@/domain/services/state-store";
 import type { Logger } from "@/domain/services/logger";
 
 const RENEW_ATTEMPTS = 3;
@@ -18,7 +18,7 @@ export interface LeaseHandle {
 
 export class ExtractionLease {
   constructor(
-    private readonly storage: FileStorage,
+    private readonly storage: StateStore,
     private readonly logger: Logger,
     private readonly ttlSeconds: number
   ) { }

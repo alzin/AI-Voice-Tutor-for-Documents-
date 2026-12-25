@@ -12,9 +12,36 @@ export interface PageExtractionDriverOptions {
   readonly concurrency: number;
   readonly sourceUrlTtlSeconds: number;
   readonly maxPageAttempts: number;
+  /**
+   * Consecutive page failures, with no success in between, after which the
+   * driver stops calling the OCR service for this document and gives up on
+   * the pages still pending. Bounds what a broken OCR service can cost.
+   */
+  readonly breakerFailures: number;
   readonly flushEveryPages: number;
   readonly flushEveryMs: number;
   readonly activeReportIntervalMs: number;
+}
+
+/** Tracks back-to-back failures across the workers of one drive. */
+class CircuitBreaker {
+  private consecutive = 0;
+  private open = false;
+
+  constructor(private readonly threshold: number) { }
+
+  get tripped(): boolean {
+    return this.open;
+  }
+
+  success(): void {
+    this.consecutive = 0;
+  }
+
+  failure(): void {
+    this.consecutive += 1;
+    if (this.consecutive >= this.threshold) this.open = true;
+  }
 }
 
 export class PageExtractionDriver {
@@ -67,9 +94,10 @@ export class PageExtractionDriver {
 
     const active = new Set<number>();
     const stopReporting = this.reportActivePeriodically(session, active);
+    const breaker = new CircuitBreaker(this.normalized(this.options.breakerFailures));
 
     try {
-      for (let pass = 0; !signal.aborted; pass += 1) {
+      for (let pass = 0; !signal.aborted && !breaker.tripped; pass += 1) {
         const targets = buffer.pending();
         if (targets.length === 0) break;
 
@@ -81,8 +109,21 @@ export class PageExtractionDriver {
           if (signal.aborted) break;
         }
 
-        await this.runPool(session, pdfUrl, targets, buffer, model, active);
+        await this.runPool(session, pdfUrl, targets, buffer, model, active, breaker);
         await buffer.flush();
+      }
+
+      if (breaker.tripped) {
+        await buffer.flush();
+        const abandoned = buffer.pending();
+        log.warn(
+          `document ${documentId} · ${this.normalized(this.options.breakerFailures)} page(s) failed ` +
+          `in a row · OCR looks unavailable · giving up on ${abandoned.length} pending page(s)`
+        );
+        await buffer.recordExhausted(abandoned);
+        for (const page of abandoned) {
+          queue.push({ event: "page-failed", data: { page } });
+        }
       }
     } finally {
       stopReporting();
@@ -110,7 +151,8 @@ export class PageExtractionDriver {
     targets: readonly number[],
     buffer: PageWriteBuffer,
     model: string | null,
-    active: Set<number>
+    active: Set<number>,
+    breaker: CircuitBreaker
   ): Promise<void> {
     const size = this.normalized(this.options.batchSize);
     let cursor = 0;
@@ -122,8 +164,8 @@ export class PageExtractionDriver {
 
     const worker = async (): Promise<void> => {
       for (let batch = take(); batch.length > 0; batch = take()) {
-        if (session.signal.aborted) return;
-        await this.extractBatch(session, pdfUrl, batch, buffer, model, active);
+        if (session.signal.aborted || breaker.tripped) return;
+        await this.extractBatch(session, pdfUrl, batch, buffer, model, active, breaker);
       }
     };
 
@@ -138,7 +180,8 @@ export class PageExtractionDriver {
     pages: number[],
     buffer: PageWriteBuffer,
     model: string | null,
-    active: Set<number>
+    active: Set<number>,
+    breaker: CircuitBreaker
   ): Promise<void> {
     const { documentId, queue, log } = session;
     for (const page of pages) {
@@ -161,10 +204,22 @@ export class PageExtractionDriver {
       for (const page of pages) {
         queue.push({ event: "page-ready", data: { page } });
       }
+      breaker.success();
     } catch (error) {
       if (session.signal.aborted) return;
       log.warn(`document ${documentId} · batch [${pages.join(", ")}] extraction failed`, error);
-      await this.extractPagesIndividually(session, pdfUrl, pages, buffer, model);
+      if (pages.length > 1) {
+        // Only a multi-page batch is worth splitting: one bad page should not
+        // sink its neighbours. A single page has nothing to split, and
+        // re-sending it here just doubled every failure.
+        await this.extractPagesIndividually(session, pdfUrl, pages, buffer, model, breaker);
+        return;
+      }
+      breaker.failure();
+      await buffer.recordFailed(pages);
+      for (const page of pages) {
+        queue.push({ event: "page-failed", data: { page } });
+      }
     } finally {
       for (const page of pages) active.delete(page);
     }
@@ -175,11 +230,12 @@ export class PageExtractionDriver {
     pdfUrl: string,
     pages: number[],
     buffer: PageWriteBuffer,
-    model: string | null
+    model: string | null,
+    breaker: CircuitBreaker
   ): Promise<void> {
     const { documentId, queue, log } = session;
     for (const page of pages) {
-      if (session.signal.aborted) return;
+      if (session.signal.aborted || breaker.tripped) return;
       try {
         const extracted = await this.extractor.extractPages(pdfUrl, [page], {
           ...(model ? { model } : {}),
@@ -188,8 +244,10 @@ export class PageExtractionDriver {
         const text = extracted.find((item) => item.pageNumber === page)?.text ?? "";
         await buffer.recordExtracted([{ pageNumber: page, text }]);
         queue.push({ event: "page-ready", data: { page } });
+        breaker.success();
       } catch (error) {
         if (session.signal.aborted) return;
+        breaker.failure();
         log.warn(`document ${documentId} · page ${page} extraction failed`, error);
         await buffer.recordFailed([page]);
         queue.push({ event: "page-failed", data: { page } });

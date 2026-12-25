@@ -5,8 +5,8 @@ Full pipeline in Python — render → recognize (PP-OCRv6/PP-OCRv5 ONNX) → la
 The Node backend keeps zero OCR code; it just calls these endpoints.
 
 The Node backend sends the PDF as a presigned S3 URL (`{ "url": ... }`) and this
-service streams the file straight from object storage — the bytes never travel
-through the request body.
+service reads it from object storage by HTTP range — only the bytes the
+requested pages need, never the whole file per request (see remote_pdf.py).
 
 Entry point: `ocr` (functions-framework). Routes on request path:
   GET  /health         → liveness
@@ -24,14 +24,12 @@ Deploy:      gcloud run deploy ocr-service --source . --function ocr ...
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import logging
 import os
 import re
 import threading
 import time
-import urllib.request
-from urllib.parse import urlparse
 
 import functions_framework
 import numpy as np
@@ -40,6 +38,7 @@ from assembly import group_into_lines
 from config import Settings
 from layout import LayoutEngine
 from ocr import OcrEngine
+from remote_pdf import RemotePdf, open_remote_pdf
 from render import PageRenderer
 from script_detector import RecognitionSample, default_model_failed
 from text_assembly import to_page_text
@@ -77,14 +76,9 @@ _WARMUP_MODELS = [
 _warmup_started = False
 _warmup_lock = threading.Lock()
 
-_ALLOWED_SCHEMES = {"http", "https"}
-_MAX_PDF_BYTES = int(os.getenv("OCR_MAX_PDF_BYTES", str(200 * 1024 * 1024)))
-_DOWNLOAD_TIMEOUT_S = float(os.getenv("OCR_DOWNLOAD_TIMEOUT_S", "60"))
-
-_PDF_CACHE_TTL_S = float(os.getenv("OCR_PDF_CACHE_TTL_S", "300"))
-_PDF_CACHE_MAX = int(os.getenv("OCR_PDF_CACHE_MAX", "4"))
-_pdf_cache: dict[str, tuple[float, bytes]] = {}
-_pdf_cache_lock = threading.Lock()
+# Shared secret the backend sends as X-OCR-Token. Empty keeps the service open,
+# as it was — set it (and OCR_SERVICE_TOKEN on the backend) to close it.
+_AUTH_TOKEN = os.getenv("OCR_AUTH_TOKEN", "")
 
 
 def _get_renderer() -> PageRenderer:
@@ -117,94 +111,26 @@ def _get_layout() -> LayoutEngine:
     return _layout
 
 
-def _load_pdf(body: dict) -> bytes:
-    """The PDF bytes, streamed from the presigned S3 URL in the request body."""
+def _load_pdf(body: dict) -> RemotePdf:
+    """The document behind the presigned URL in the request body.
+
+    Nothing is downloaded here: the renderer pulls only the byte ranges it
+    needs for the pages it is asked for.
+    """
     url = body.get("url")
     if not url:
         raise ValueError("request must include a 'url'")
-    return _download(url)
+    return open_remote_pdf(url)
 
 
-def _download(url: str) -> bytes:
-    parsed = urlparse(url)
-    if parsed.scheme not in _ALLOWED_SCHEMES:
-        raise ValueError(f"unsupported url scheme: {parsed.scheme or '(none)'}")
-
-    cache_key = f"{parsed.netloc}{parsed.path}"
-    cached = _pdf_cache_get(cache_key)
-    if cached is not None:
-        return cached
-
-    started = time.time()
-    try:
-        request = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT_S) as response:
-            declared = response.headers.get("Content-Length")
-            if declared is not None and int(declared) > _MAX_PDF_BYTES:
-                raise ValueError(f"pdf exceeds {_MAX_PDF_BYTES} byte limit")
-            data = _read_capped(response, _MAX_PDF_BYTES)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"failed to fetch pdf: {error}") from error
-
-    log.info("downloaded pdf (%d bytes) in %dms", len(data), int((time.time() - started) * 1000))
-    _pdf_cache_put(cache_key, data)
-    return data
-
-
-def _read_capped(response, limit: int) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = response.read(1 << 16)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise ValueError(f"pdf exceeds {limit} byte limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _pdf_cache_get(key: str) -> bytes | None:
-    now = time.time()
-    with _pdf_cache_lock:
-        entry = _pdf_cache.get(key)
-        if entry is None:
-            return None
-        expires_at, data = entry
-        if expires_at < now:
-            _pdf_cache.pop(key, None)
-            return None
-        return data
-
-
-def _pdf_cache_put(key: str, data: bytes) -> None:
-    with _pdf_cache_lock:
-        # Evict the soonest-to-expire entries once the cache is full.
-        while len(_pdf_cache) >= _PDF_CACHE_MAX and key not in _pdf_cache:
-            oldest = min(_pdf_cache, key=lambda k: _pdf_cache[k][0])
-            _pdf_cache.pop(oldest, None)
-        _pdf_cache[key] = (time.time() + _PDF_CACHE_TTL_S, data)
-
-
-def _fingerprint(pdf_bytes: bytes) -> str:
-    n = len(pdf_bytes)
-    sample = min(4096, n)
-    h = hashlib.sha1()
-    h.update(str(n).encode())
-    h.update(pdf_bytes[:sample])
-    h.update(pdf_bytes[n - sample :])
-    return h.hexdigest()
-
-
-def _detect_model(pdf_bytes: bytes) -> str:
+def _detect_model(pdf: RemotePdf) -> str:
     """Port of PaddleOcrTextExtractor.detectModel: probe first pages with the
     default model, then let OcrScriptDetector decide default vs arabic."""
     renderer, ocr = _get_renderer(), _get_ocr()
     try:
-        total = renderer.count(pdf_bytes)
+        total = renderer.count(pdf)
         probe = list(range(1, min(_PROBE_PAGE_COUNT, total) + 1))
-        rendered = renderer.render(pdf_bytes, probe)
+        rendered = renderer.render(pdf, probe)
         if not rendered:
             return "default"
         samples: list[RecognitionSample] = []
@@ -219,29 +145,30 @@ def _detect_model(pdf_bytes: bytes) -> str:
         return "default"
 
 
-def _choose_model(pdf_bytes: bytes) -> str:
-    key = _fingerprint(pdf_bytes)
+def _choose_model(pdf: RemotePdf) -> str:
+    key = pdf.fingerprint()
     cached = _model_cache.get(key)
     if cached:
         return cached
-    choice = _detect_model(pdf_bytes)
+    choice = _detect_model(pdf)
     _model_cache[key] = choice
     return choice
 
 
 def _extract_pages(body: dict) -> dict:
     renderer, ocr, layout = _get_renderer(), _get_ocr(), _get_layout()
-    pdf_bytes = _load_pdf(body)
+    pdf = _load_pdf(body)
     pages = body.get("pages") or []
 
     started = time.time()
+    fetched_before, requests_before = pdf.bytes_fetched, pdf.requests_made
     # The caller may pass the model it already resolved via /detect-model. The
     # probe is deterministic for a given PDF, so this is the same choice the
     # local detection would make — it just is not recomputed on every instance
     # that has not seen this document before.
     requested = body.get("model")
-    model = requested if requested in _VALID_MODELS else _choose_model(pdf_bytes)
-    rendered = renderer.render(pdf_bytes, pages)
+    model = requested if requested in _VALID_MODELS else _choose_model(pdf)
+    rendered = renderer.render(pdf, pages)
     out_pages = []
     for page_number, image in rendered:
         items = ocr.recognize(image, model)
@@ -249,10 +176,13 @@ def _extract_pages(body: dict) -> dict:
         lines = group_into_lines(items)
         out_pages.append({"page_number": page_number, "text": to_page_text(lines, regions, model)})
     log.info(
-        "extracted %d page(s) with %s model in %dms",
+        "extracted %d page(s) with %s model in %dms · fetched %d of %d pdf bytes in %d range request(s)",
         len(out_pages),
         model,
         int((time.time() - started) * 1000),
+        pdf.bytes_fetched - fetched_before,
+        pdf.size,
+        pdf.requests_made - requests_before,
     )
     return {"pages": out_pages}
 
@@ -319,6 +249,11 @@ def ocr(request):
 
     if path.endswith("/health") or path == "/":
         return {"ok": True}
+
+    if _AUTH_TOKEN and not hmac.compare_digest(
+        request.headers.get("X-OCR-Token", ""), _AUTH_TOKEN
+    ):
+        return ({"error": "unauthorized"}, 401)
 
     body = request.get_json(silent=True) or {}
     try:

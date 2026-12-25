@@ -1,6 +1,6 @@
 import type { DocumentPagesFile } from "@/domain/entities/document-pages";
 import { PreconditionFailedError } from "@/domain/errors/app-error";
-import type { FileStorage } from "@/domain/services/file-storage";
+import type { StateStore } from "@/domain/services/state-store";
 import type { Logger } from "@/domain/services/logger";
 
 export interface PageEntry {
@@ -11,6 +11,8 @@ export interface PageEntry {
 export interface MergeOptions {
   readonly pageCount?: number;
   readonly failedPages?: number[];
+  /** Pages to give up on outright: marked failed with their attempts used up. */
+  readonly exhaustedPages?: number[];
 }
 
 const MAX_MERGE_ATTEMPTS = 4;
@@ -26,7 +28,7 @@ const EMPTY_FILE: DocumentPagesFile = {
 
 export class DocumentPagesStore {
   constructor(
-    private readonly storage: FileStorage,
+    private readonly storage: StateStore,
     private readonly logger: Logger,
     private readonly maxPageAttempts: number
   ) { }
@@ -98,6 +100,10 @@ export class DocumentPagesStore {
     for (const page of options?.failedPages ?? []) {
       failed.add(page);
       attempts[String(page)] = (attempts[String(page)] ?? 0) + 1;
+    }
+    for (const page of options?.exhaustedPages ?? []) {
+      failed.add(page);
+      attempts[String(page)] = Math.max(attempts[String(page)] ?? 0, this.maxPageAttempts);
     }
     for (const key of Object.keys(pages)) {
       failed.delete(Number(key));

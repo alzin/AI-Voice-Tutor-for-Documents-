@@ -14,21 +14,29 @@ import pypdfium2 as pdfium
 from config import Settings
 
 
+def _as_input(source):
+    """PDF bytes pass straight through; a RemotePdf yields a fresh stream."""
+    return source.open() if hasattr(source, "open") else source
+
+
 class PageRenderer:
     def __init__(self, settings: Settings) -> None:
         self._dpi = settings.dpi
 
-    def count(self, pdf_bytes: bytes) -> int:
-        pdf = pdfium.PdfDocument(pdf_bytes)
+    def count(self, source) -> int:
+        pdf = pdfium.PdfDocument(_as_input(source))
         try:
             return len(pdf)
         finally:
             pdf.close()
 
-    def render(self, pdf_bytes: bytes, page_numbers: list[int]) -> list[tuple[int, np.ndarray]]:
+    def render(self, source, page_numbers: list[int]) -> list[tuple[int, np.ndarray]]:
         """Returns (page_number, HxWx3 uint8 gray-as-RGB) for each valid page,
-        de-duplicated and in ascending page order (matches PdfiumPageRenderer)."""
-        pdf = pdfium.PdfDocument(pdf_bytes)
+        de-duplicated and in ascending page order (matches PdfiumPageRenderer).
+
+        `source` is PDF bytes or a RemotePdf; for the latter PDFium reads through
+        a seekable stream, so only the requested pages' bytes are fetched."""
+        pdf = pdfium.PdfDocument(_as_input(source))
         try:
             total = len(pdf)
             scale = self._dpi / 72.0

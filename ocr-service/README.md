@@ -27,6 +27,7 @@ layout = LayoutDetection(); boxes = layout.predict(img)[0]['boxes']  # label / s
 
 ```
 main.py            entry point def ocr(request); model auto-select; returns text
+remote_pdf.py      reads the PDF by HTTP range — only the bytes a page needs
 render.py          pypdfium2 → 150dpi page images
 ocr.py             official PaddleOCR (detect + recognize)
 layout.py          official PaddleOCR LayoutDetection
@@ -70,11 +71,19 @@ OCR_SERVICE_URL=http://localhost:8080
 
 ## Endpoints
 
-| Method | Path             | Body                   | Returns                             |
-| ------ | ---------------- | ---------------------- | ----------------------------------- |
-| GET    | `/health`        | —                      | `{ ok: true }`                      |
-| POST   | `/count-pages`   | `{ pdf }` (base64)     | `{ count }`                         |
-| POST   | `/extract-pages` | `{ pdf, pages:[1,2] }` | `{ pages:[{ page_number, text }] }` |
+| Method | Path             | Body                           | Returns                             |
+| ------ | ---------------- | ------------------------------ | ----------------------------------- |
+| GET    | `/health`        | —                              | `{ ok: true }`                      |
+| POST   | `/count-pages`   | `{ url }`                      | `{ count }`                         |
+| POST   | `/detect-model`  | `{ url }`                      | `{ model }`                         |
+| POST   | `/extract-pages` | `{ url, pages:[1,2], model? }` | `{ pages:[{ page_number, text }] }` |
+
+`url` is a presigned GET URL. The service does **not** download the file: it
+reads it by HTTP `Range`, fetching only the blocks PDFium asks for (the
+cross-reference table and the requested pages). Blocks are cached in memory per
+instance. Each `/extract-pages` log line reports how many bytes were fetched.
+If the storage server ignores `Range`, the whole file is downloaded once and
+cached, as before.
 
 Default-vs-Arabic model selection happens inside the function (probe + script
 detector), cached per PDF.
@@ -89,6 +98,12 @@ detector), cached per PDF.
 | `OCR_MIN_CONFIDENCE`  | `0.5`   | Recognition confidence floor.    |
 | `OCR_LAYOUT_MIN_SCORE`| `0.5`   | Layout region score floor.       |
 | `OCR_ENABLE_MKLDNN`   | `false` | Enable Paddle CPU MKLDNN/oneDNN. |
+| `OCR_AUTH_TOKEN`      | *(empty)* | Shared secret required in the `X-OCR-Token` header (set `OCR_SERVICE_TOKEN` on the backend to the same value). Empty leaves the service open. |
+| `OCR_ALLOWED_URL_HOSTS` | *(empty)* | Comma-separated hosts PDFs may be fetched from, e.g. `s3.ap-northeast-1.amazonaws.com`. Empty allows any host. |
+| `OCR_RANGE_BLOCK_BYTES` | `32768` | Block size for range reads. |
+| `OCR_RANGE_MAX_BYTES` | `1048576` | Largest single range request once a sequential read has ramped up. |
+| `OCR_PDF_CACHE_TTL_S` | `300`   | How long an instance keeps a document's fetched blocks. |
+| `OCR_PDF_CACHE_MAX`   | `4`     | Documents cached per instance. |
 | `OCR_CPU_THREADS`     | `4`     | Paddle intra-op thread pool size — match to the Cloud Run vCPU limit, not left to Paddle's own default, or a saturated container just thrashes on context switches. |
 | `OCR_DETECTION_MODEL` | `PP-OCRv5_mobile_det` | Text detection model. Unset default is the "_server" variant — accurate but far slower on CPU. |
 | `OCR_RECOGNITION_MODEL` | `PP-OCRv5_mobile_rec` | Text recognition model (default engine only; the Arabic engine keeps its lang-selected rec model). |

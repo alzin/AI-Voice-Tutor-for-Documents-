@@ -6,6 +6,10 @@ import type { PageExtractionStreamEvent } from "@/types";
 const activeRuns = new Map<string, AbortController>();
 
 const MAX_BACKOFF_MS = 15_000;
+// Reconnects in a row with no newly extracted page before the watch gives up.
+// Unbounded, an open tab kept re-opening the stream (and re-queueing the
+// extraction job behind it) for as long as the page stayed open.
+const MAX_STALLED_RECONNECTS = 8;
 
 export function isExtractionWatchActive(documentId: string): boolean {
   return activeRuns.has(documentId);
@@ -33,15 +37,20 @@ export function startExtractionWatch(documentId: string): void {
 
 async function run(documentId: string, signal: AbortSignal): Promise<void> {
   let attempt = 0;
+  let extractedSeen = extractedCount(documentId);
   while (!signal.aborted) {
     try {
       const body = await openExtractionStream(documentId, signal);
       await readEventStream<PageExtractionStreamEvent>(body, (event) => {
         if (event.event === "ping") return;
-        if (event.event === "progress" || event.event === "page-ready") {
+        useDocumentStore.getState().applyExtractionEvent(documentId, event);
+        // Only a page that actually finished counts as progress. The snapshot
+        // every new connection opens with does not.
+        const extracted = extractedCount(documentId);
+        if (extracted > extractedSeen) {
+          extractedSeen = extracted;
           attempt = 0;
         }
-        useDocumentStore.getState().applyExtractionEvent(documentId, event);
       });
     } catch {
       // Connection failed or dropped — fall through to the retry delay.
@@ -50,9 +59,20 @@ async function run(documentId: string, signal: AbortSignal): Promise<void> {
     if (signal.aborted || useDocumentStore.getState().extraction[documentId]?.done) {
       return;
     }
+    if (attempt >= MAX_STALLED_RECONNECTS) {
+      useDocumentStore.getState().applyExtractionEvent(documentId, {
+        event: "error",
+        data: { error: "Page extraction stalled." }
+      });
+      return;
+    }
     await sleep(Math.min(1000 * 2 ** attempt, MAX_BACKOFF_MS), signal);
     attempt += 1;
   }
+}
+
+function extractedCount(documentId: string): number {
+  return useDocumentStore.getState().extraction[documentId]?.extractedPages.length ?? 0;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

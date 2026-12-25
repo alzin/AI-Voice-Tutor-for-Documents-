@@ -41,6 +41,8 @@ import { OcrScriptDetector } from "@/domain/logic/pdf/ocr-script-detector";
 import { RtlVisualOrderConverter } from "@/domain/logic/pdf/rtl-visual-order-converter";
 
 import { initializeDatabase } from "@/infrastructure/database/data-source";
+import { MigratingStateStore } from "@/infrastructure/services/storage/migrating-state-store";
+import { PostgresStateStore } from "@/infrastructure/services/storage/postgres-state-store";
 import { TypeOrmDocumentRepository } from "@/infrastructure/database/repositories/typeorm-document.repository";
 import { TypeOrmUserRepository } from "@/infrastructure/database/repositories/typeorm-user.repository";
 import { TypeOrmUserCostRepository } from "@/infrastructure/database/repositories/typeorm-user-cost.repository";
@@ -137,13 +139,16 @@ export async function buildContainer(): Promise<Container> {
   const textExtractor = new RemoteOcrTextExtractor(ENV_CONFIG, logger);
   const pdfPageCounter = new PdfiumPageRenderer();
 
+  // Page text and the extraction lease live in Postgres. Old documents still
+  // have their pages.json in object storage; it is read once and moved over.
+  const stateStore = new MigratingStateStore(new PostgresStateStore(dataSource), fileStorage);
   const documentPagesStore = new DocumentPagesStore(
-    fileStorage,
+    stateStore,
     logger,
     ENV_CONFIG.MAX_PAGE_EXTRACTION_ATTEMPTS
   );
   const extractionLease = new ExtractionLease(
-    fileStorage,
+    stateStore,
     logger,
     ENV_CONFIG.EXTRACTION_LEASE_TTL_SECONDS
   );
@@ -229,6 +234,7 @@ export async function buildContainer(): Promise<Container> {
       concurrency: ENV_CONFIG.PAGE_EXTRACTION_CONCURRENCY,
       sourceUrlTtlSeconds: ENV_CONFIG.OCR_SOURCE_URL_TTL_SECONDS,
       maxPageAttempts: ENV_CONFIG.MAX_PAGE_EXTRACTION_ATTEMPTS,
+      breakerFailures: ENV_CONFIG.PAGE_EXTRACTION_BREAKER_FAILURES,
       flushEveryPages: ENV_CONFIG.PAGE_EXTRACTION_FLUSH_PAGES,
       flushEveryMs: ENV_CONFIG.PAGE_EXTRACTION_FLUSH_MS,
       activeReportIntervalMs: ENV_CONFIG.PAGE_EXTRACTION_ACTIVE_REPORT_MS

@@ -8,8 +8,11 @@ import type { DocumentPagesFile } from "@/domain/entities/document-pages";
 import { extractedPages, pagesNeedingWork } from "@/domain/entities/document-pages";
 import type { ExtractionQueue } from "@/domain/services/extraction-queue";
 
-const WATCH_INTERVAL_MS = 2_000;
-const REQUEUE_INTERVAL_MS = 30_000;
+const WATCH_INTERVAL_MS = 5_000;
+const REQUEUE_INTERVAL_MS = 60_000;
+// A watcher nudges a stalled extraction only a few times. Without a cap an
+// open browser tab re-queued the job every 30s for as long as it stayed open.
+const MAX_REQUEUES = 3;
 
 export class PageExtractionWatcher {
   constructor(
@@ -25,6 +28,7 @@ export class PageExtractionWatcher {
     let seenFailed = new Set(known?.failed ?? []);
     const seenStarted = new Set<number>();
     let lastEnqueueAt = Date.now();
+    let requeues = 0;
 
     while (!signal.aborted) {
       await abortableSleep(WATCH_INTERVAL_MS, signal);
@@ -57,8 +61,13 @@ export class PageExtractionWatcher {
         return;
       }
 
-      if (active.length === 0 && Date.now() - lastEnqueueAt >= REQUEUE_INTERVAL_MS) {
+      if (
+        active.length === 0 &&
+        requeues < MAX_REQUEUES &&
+        Date.now() - lastEnqueueAt >= REQUEUE_INTERVAL_MS
+      ) {
         lastEnqueueAt = Date.now();
+        requeues += 1;
         try {
           await this.queue.enqueue({ userId, documentId });
         } catch (error) {
