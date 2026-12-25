@@ -36,6 +36,14 @@ class MemoryStorage implements FileStorage {
     this.objects.set(input.key, { body: input.body, eTag: `v${this.version}` });
   }
 
+  async downloadToFile(): Promise<boolean> {
+    return false;
+  }
+
+  async putFile(): Promise<void> {
+    throw new Error("not used");
+  }
+
   async get(key: string): Promise<RetrievedFile | null> {
     const found = this.objects.get(key);
     return found ? { body: found.body, contentType: "application/json", eTag: found.eTag } : null;
