@@ -12,7 +12,7 @@ function baseOptions(): CookieOptions {
   return {
     httpOnly: true,
     secure: ENV_CONFIG.NODE_ENV === "production",
-    sameSite: ENV_CONFIG.NODE_ENV === "production" ? "none" : "lax",
+    sameSite: ENV_CONFIG.COOKIE_SAME_SITE,
     path: "/"
   };
 }
