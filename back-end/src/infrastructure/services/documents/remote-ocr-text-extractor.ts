@@ -17,7 +17,16 @@ interface DetectModelResponse {
   model?: string;
 }
 
-const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504]);
+// Only "no instance free right now" is retried here. Everything else — a
+// crashed instance (502/503), a gateway timeout (504), a client timeout or a
+// dropped connection — is a page failure the caller records and budgets.
+// Retrying those at this layer multiplied with the caller's own retries and
+// made the OCR service re-download the same PDF dozens of times per page.
+const RETRYABLE_STATUSES = new Set([429]);
+
+// Hard ceiling regardless of OCR_SERVICE_MAX_ATTEMPTS, so a misconfigured
+// environment cannot bring the retry storm back.
+const MAX_SATURATION_ATTEMPTS = 3;
 
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -83,7 +92,10 @@ export class RemoteOcrTextExtractor implements DocumentTextExtractor {
   }
 
   private async call<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
-    const attempts = Math.max(1, this.config.OCR_SERVICE_MAX_ATTEMPTS);
+    const attempts = Math.min(
+      MAX_SATURATION_ATTEMPTS,
+      Math.max(1, this.config.OCR_SERVICE_MAX_ATTEMPTS)
+    );
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -117,9 +129,13 @@ export class RemoteOcrTextExtractor implements DocumentTextExtractor {
     const unlink = link(signal, controller);
 
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (this.config.OCR_SERVICE_TOKEN) {
+        headers["X-OCR-Token"] = this.config.OCR_SERVICE_TOKEN;
+      }
       const response = await fetch(`${this.config.OCR_SERVICE_URL}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal
       });
@@ -141,7 +157,7 @@ export class RemoteOcrTextExtractor implements DocumentTextExtractor {
       throw new OcrRequestError(
         `OCR function ${path} → ${(error as Error)?.message ?? "network error"}`,
         null,
-        true,
+        false,
         null
       );
     } finally {

@@ -9,7 +9,9 @@ const STATUS_CODES: Record<RunExtractionJobStatus, number> = {
   done: 200,
   continued: 200,
   missing: 200,
-  busy: 409,
+  // Another worker already holds the lease, so this task has nothing to do.
+  // A non-2xx here made Cloud Tasks retry it again and again for no reason.
+  busy: 200,
   failed: 500
 };
 

@@ -11,6 +11,7 @@ export class PageWriteBuffer {
   private view: DocumentPagesFile | null;
   private bufferedPages: PageEntry[] = [];
   private bufferedFailed: number[] = [];
+  private bufferedExhausted: number[] = [];
   private readonly settled = new Set<number>();
   private lastFlushAt = Date.now();
   private chain: Promise<void> = Promise.resolve();
@@ -53,6 +54,15 @@ export class PageWriteBuffer {
     await this.maybeFlush();
   }
 
+  /** Gives up on pages for good — they stop counting as pending work. */
+  async recordExhausted(pages: readonly number[]): Promise<void> {
+    for (const page of pages) {
+      this.bufferedExhausted.push(page);
+      this.settled.add(page);
+    }
+    await this.flush();
+  }
+
   private async maybeFlush(): Promise<void> {
     const buffered = this.bufferedPages.length + this.bufferedFailed.length;
     const due =
@@ -71,22 +81,27 @@ export class PageWriteBuffer {
   private async flushOnce(): Promise<void> {
     const entries = this.bufferedPages;
     const failed = this.bufferedFailed;
-    if (entries.length === 0 && failed.length === 0) return;
+    const exhausted = this.bufferedExhausted;
+    if (entries.length === 0 && failed.length === 0 && exhausted.length === 0) return;
 
     this.bufferedPages = [];
     this.bufferedFailed = [];
+    this.bufferedExhausted = [];
     this.lastFlushAt = Date.now();
 
     try {
       this.view = await this.store.mergePages(this.userId, this.documentId, entries, {
         pageCount: this.pageCount,
-        failedPages: failed
+        failedPages: failed,
+        exhaustedPages: exhausted
       });
       for (const entry of entries) this.settled.delete(entry.pageNumber);
       for (const page of failed) this.settled.delete(page);
+      for (const page of exhausted) this.settled.delete(page);
     } catch (error) {
       this.bufferedPages = entries.concat(this.bufferedPages);
       this.bufferedFailed = failed.concat(this.bufferedFailed);
+      this.bufferedExhausted = exhausted.concat(this.bufferedExhausted);
       throw error;
     }
   }
