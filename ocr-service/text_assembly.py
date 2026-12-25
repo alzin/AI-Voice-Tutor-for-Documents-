@@ -12,6 +12,7 @@ import unicodedata
 
 import rtl
 import script_direction
+from column_fallback import order_by_geometry
 from layout import Region
 from ocr import OcrItem
 from reading_order import ReadingOrderBuilder
@@ -42,12 +43,9 @@ def _order_lines(lines: list[list[OcrItem]], regions: list[Region]) -> list[list
     ordered = _builder.order(kept, regions)
     if ordered is not None:
         return ordered
-    result: list[list[OcrItem]] = []
-    for line in lines:
-        projected = project(line)
-        if projected:
-            result.append(projected)
-    return result
+    # Layout was unusable for this page: order by geometry so side-by-side
+    # columns are still read one after the other.
+    return order_by_geometry(kept)
 
 
 def to_page_text(lines: list[list[OcrItem]], regions: list[Region], model: str = "default") -> str:

@@ -24,6 +24,8 @@ _SPAN_TOLERANCE = 48
 _MIN_COLUMN_LINES = 3
 _MAX_IMAGE_NOISE_CONFIDENCE = 0.75
 _MIN_COLUMN_TEXT_RATIO = 4
+# Narrowest horizontal space that separates two side-by-side blocks.
+_BLOCK_GUTTER = 8.0
 
 _END_DOTS = re.compile(r"(?:\. ?){2,}$|…$")
 
@@ -50,19 +52,66 @@ class ReadingOrderBuilder:
         if len(orphans) / len(items) > _MAX_ORPHAN_RATIO:
             return None
 
-        content: list[_OrderedLine] = []
+        # One block per region, plus one per line that fell outside every
+        # region. The layout model lists regions by confidence, not position,
+        # so blocks are put into reading order here.
+        blocks: list[list[_OrderedLine]] = []
         trailing: list[_OrderedLine] = []
         for index, region in enumerate(regions):
             splittable = self._is_splittable_region(region, regions)
             lines = [_OrderedLine(items=line, splittable=splittable) for line in self._group_into_lines(buckets[index])]
             if region.label in _TRAILING_LABELS:
                 trailing.extend(lines)
-            else:
-                content.extend(lines)
-        orphan_lines = [_OrderedLine(items=line, splittable=True) for line in self._group_into_lines(orphans)]
+            elif lines:
+                blocks.append(lines)
+        for line in self._group_into_lines(orphans):
+            blocks.append([_OrderedLine(items=line, splittable=True)])
 
-        ordered = self._read_columnwise(content + orphan_lines) + trailing
+        content = [line for block in self._order_blocks(blocks) for line in block]
+        ordered = self._read_columnwise(content) + trailing
         return [line.items for line in ordered]
+
+    def _order_blocks(self, blocks: list[list[_OrderedLine]]) -> list[list[_OrderedLine]]:
+        """Top to bottom; blocks sitting side by side are read left to right."""
+        boxed = [(self._block_box(block), block) for block in blocks]
+        return [block for _, block in self._order_boxed(boxed, 0)]
+
+    def _order_boxed(self, boxed: list, depth: int) -> list:
+        if len(boxed) < 2 or depth > 6:
+            return sorted(boxed, key=lambda entry: (entry[0][1], entry[0][0]))
+        # Rows first: a gap running the full width separates stacked bands.
+        bands = self._cut(boxed, axis=1, min_gap=0.0)
+        if len(bands) > 1:
+            return [entry for band in bands for entry in self._order_boxed(band, depth + 1)]
+        # One band: a gutter running its full height separates columns.
+        columns = self._cut(boxed, axis=0, min_gap=_BLOCK_GUTTER)
+        if len(columns) > 1:
+            return [entry for column in columns for entry in self._order_boxed(column, depth + 1)]
+        return sorted(boxed, key=lambda entry: (entry[0][1], entry[0][0]))
+
+    @staticmethod
+    def _cut(boxed: list, axis: int, min_gap: float) -> list[list]:
+        """Groups boxes separated along `axis` (0 = x, 1 = y) by more than `min_gap`."""
+        ordered = sorted(boxed, key=lambda entry: entry[0][axis])
+        groups: list[list] = [[ordered[0]]]
+        reach = ordered[0][0][axis + 2]
+        for entry in ordered[1:]:
+            if entry[0][axis] - reach > min_gap:
+                groups.append([entry])
+            else:
+                groups[-1].append(entry)
+            reach = max(reach, entry[0][axis + 2])
+        return groups
+
+    @staticmethod
+    def _block_box(block: list[_OrderedLine]) -> tuple[float, float, float, float]:
+        items = [item for line in block for item in line.items]
+        return (
+            min(item.x for item in items),
+            min(item.y for item in items),
+            max(item.x + item.width for item in items),
+            max(item.y + item.height for item in items),
+        )
 
     def _is_splittable_region(self, region: Region, regions: list[Region]) -> bool:
         if region.label not in _ROW_BOUND_LABELS:
