@@ -1,0 +1,41 @@
+# Builds back-end/ and rolls the image out to an existing Cloud Run service.
+# `services update --image` changes only the image, so environment variables,
+# secrets and scaling stay as configured on the service.
+#
+# Each trigger sets _SERVICE, _REGION and _AR_HOSTNAME for its environment.
+substitutions:
+  _SERVICE: ai-sensei-backend-test
+  _REGION: asia-northeast1
+  _AR_HOSTNAME: asia-northeast1-docker.pkg.dev
+  _AR_REPOSITORY: cloud-run-source-deploy
+  _IMAGE: ${_AR_HOSTNAME}/${PROJECT_ID}/${_AR_REPOSITORY}/ai-sensei/${_SERVICE}
+
+steps:
+  - id: Build
+    name: gcr.io/cloud-builders/docker
+    args: [build, -t, "${_IMAGE}:${COMMIT_SHA}", -f, back-end/Dockerfile, back-end]
+
+  - id: Push
+    name: gcr.io/cloud-builders/docker
+    args: [push, "${_IMAGE}:${COMMIT_SHA}"]
+
+  - id: Deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update
+      - ${_SERVICE}
+      - --image=${_IMAGE}:${COMMIT_SHA}
+      - --region=${_REGION}
+      - --update-labels=commit-sha=${COMMIT_SHA},gcb-build-id=${BUILD_ID}
+      - --quiet
+
+images:
+  - ${_IMAGE}:${COMMIT_SHA}
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+  substitutionOption: ALLOW_LOOSE

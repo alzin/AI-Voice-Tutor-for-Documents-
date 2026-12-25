@@ -1,550 +1,261 @@
-# AI Voice Tutor for Documents
+# AI Sensei
 
-> **In one sentence:** Upload a PDF (or a text/markdown file), and an AI tutor reads it for you — answering your questions by voice or text, but **only** using what is written inside that file.
+An AI voice tutor for documents. A learner uploads a PDF, picks a few pages, and a tutor teaches those pages out loud, one point at a time, answering questions by voice or text and citing the passage it is talking about.
 
-Think of it like hiring a private teacher who is given a single book to study. The teacher will only answer from that book. If something isn't in the book, the teacher will say so — they won't make things up from the internet.
+Production: <https://ai.nipporia.com> · Test: <https://ai-voice-tutor-for-documents.vercel.app>
 
----
+This repository is the single source for all three services and for both environments.
 
-## Table of Contents
+## Contents
 
-- [What Can It Do?](#what-can-it-do)
-- [Who Is This For?](#who-is-this-for)
-- [How It Works (The Simple Picture)](#how-it-works-the-simple-picture)
-- [Workflows — Step by Step](#workflows--step-by-step)
-  - [Workflow 1: Uploading a Document](#workflow-1-uploading-a-document)
-  - [Workflow 2: Asking a Question (Text)](#workflow-2-asking-a-question-text)
-  - [Workflow 3: Asking a Question (Voice)](#workflow-3-asking-a-question-voice)
-  - [Workflow 4: Hearing the Tutor Speak](#workflow-4-hearing-the-tutor-speak)
-  - [Workflow 5: Quiz / Lesson Modes](#workflow-5-quiz--lesson-modes)
-- [The Two Apps Inside This Project](#the-two-apps-inside-this-project)
-- [The Tech (In Plain Words)](#the-tech-in-plain-words)
-- [Project Structure](#project-structure)
-- [Setup — From Zero to Running](#setup--from-zero-to-running)
-- [Running the App](#running-the-app)
-- [How the AI Tutor Thinks (For the Curious)](#how-the-ai-tutor-thinks-for-the-curious)
-- [How the App Finds the Right Answer (RAG, Explained Simply)](#how-the-app-finds-the-right-answer-rag-explained-simply)
-- [API Reference](#api-reference)
-- [Database Tables](#database-tables)
-- [Deployment](#deployment)
-- [Common Questions](#common-questions)
+- [How it works](#how-it-works)
+- [Repository layout](#repository-layout)
+- [Architecture](#architecture)
+- [Page extraction in detail](#page-extraction-in-detail)
+- [Environments and deployment](#environments-and-deployment)
+- [Cost controls](#cost-controls)
+- [Run it locally](#run-it-locally)
+- [Configuration](#configuration)
+- [Tests](#tests)
+- [Operations](#operations)
+- [Known limitations](#known-limitations)
 
----
+## How it works
 
-## What Can It Do?
+1. **Sign in** with Google.
+2. **Upload a PDF.** The browser sends the file straight to S3 through a presigned URL; the backend only registers it.
+3. **Pages are read in the background.** Every page goes through OCR, so scanned books work as well as digital PDFs. Progress streams to the browser page by page.
+4. **Start a lesson** on up to 5 pages. The tutor teaches from the text of those pages only.
+5. **Talk or type.** Speech is detected in the browser, transcribed, answered by the tutor model, and spoken back sentence by sentence while the text streams in. Each reply can point at the passage it refers to in the PDF viewer.
 
-- 📄 **Read any PDF, `.txt`, or `.md` file** you give it (up to 30 MB).
-- 💬 **Chat with you in writing** about what's inside.
-- 🎙️ **Listen to you talk** (record with your microphone) and turn your voice into a question.
-- 🔊 **Talk back to you out loud** using a natural AI voice.
-- 📍 **Show you exactly where** the answer came from in the document (page number + a quote).
-- 📚 **Remember your documents** so you can come back to them later.
-- 🎓 **Switch modes** — normal chat, quiz me, or run a guided lesson.
-- 🧪 **Work without an API key** in "demo mode" so you can try it offline.
+The interface is available in English, Japanese, Arabic and German.
 
----
+## Repository layout
 
-## Who Is This For?
+| Folder | What it is | Stack |
+|---|---|---|
+| [`front-end/`](front-end) | Single-page app: library, PDF viewer, lesson workspace, voice | React 19, Vite, Zustand, Tailwind, pdf.js, `@ricky0123/vad-web` |
+| [`back-end/`](back-end) | REST and streaming API, auth, lesson logic, extraction orchestration | Node 22, Express, TypeORM, PostgreSQL, OpenAI SDK |
+| [`ocr-service/`](ocr-service) | Stateless OCR over HTTP: renders PDF pages and reads them | Python 3.13, PaddleOCR (PP-OCRv5 mobile), PP-DocLayout-S, pypdfium2 |
+| [`deploy/`](deploy) | Cloud Build definitions, one per service | Cloud Build, Cloud Run |
 
-- 🧑‍🎓 **Students** revising notes, textbooks, or research papers.
-- 👩‍🏫 **Teachers** preparing material from PDFs.
-- 🧑‍💻 **Developers** learning Clean Architecture + RAG (retrieval-augmented generation) by example.
-- 🧐 **Anyone** who has a long PDF and wants to "talk" to it instead of scrolling through it.
+The backend follows a layered layout: `domain/` (entities, pure logic, interfaces), `application/` (use cases and services), `infrastructure/` (HTTP, database, OpenAI, S3, queue), wired together in [`back-end/src/container.ts`](back-end/src/container.ts).
 
----
-
-## How It Works (The Simple Picture)
+## Architecture
 
 ```mermaid
 flowchart LR
-    A[👤 You] -- "upload PDF" --> B[🌐 Web App]
-    A -- "ask question (text/voice)" --> B
-    B -- "saves & processes" --> C[🧠 Back End Server]
-    C -- "stores file" --> D[(☁️ Cloud Storage)]
-    C -- "stores text + index" --> E[(🗄️ Database)]
-    C -- "asks AI" --> F[🤖 OpenAI]
-    F -- "answer" --> C
-    C -- "streams answer" --> B
-    B -- "shows text + speaks aloud" --> A
+    B[Browser<br/>React SPA]
+
+    subgraph GCP[Google Cloud]
+        API[back-end<br/>Cloud Run]
+        Q[Cloud Tasks<br/>ocr-extraction]
+        OCR[ocr-service<br/>Cloud Run]
+    end
+
+    PG[(PostgreSQL)]
+    S3[(AWS S3<br/>PDF files)]
+    OAI[OpenAI<br/>tutor, speech-to-text,<br/>text-to-speech]
+
+    B -- "REST + SSE, cookie auth" --> API
+    B -- "PUT / GET PDF<br/>presigned URL" --> S3
+    API -- "enqueue job" --> Q
+    Q -- "POST /internal/extraction/run" --> API
+    API -- "POST /extract-pages<br/>presigned URL + token" --> OCR
+    OCR -- "HTTP Range reads" --> S3
+    API --> PG
+    API --> OAI
 ```
 
-Three main pieces:
+### What each part owns
 
-| Piece | What it is | What it does |
-|---|---|---|
-| **Front end** | The website you see in the browser | Lets you upload files, talk, listen, and chat |
-| **Back end** | A server running on your computer | Reads the PDF, talks to OpenAI, sends answers back |
-| **OpenAI** | An external AI service | Understands questions, writes answers, transcribes voice, generates speech |
+- **Browser.** Uploads and downloads PDFs directly from S3. Renders pages with pdf.js. Detects speech locally (voice activity detection runs in the browser through ONNX Runtime) and only sends audio once the learner has finished a sentence.
+- **Backend.** Google OAuth with JWT access and refresh cookies. Stores users, documents and per-user AI cost in PostgreSQL. Orchestrates page extraction, builds the tutor prompt from the selected pages, streams the reply as server-sent events, and tracks cost per request.
+- **OCR service.** Has no state and no credentials. It receives a short-lived presigned URL, fetches only the byte ranges of the PDF it needs, renders the requested pages at 150 dpi, runs detection, recognition and layout analysis, and returns ordered text.
+- **PostgreSQL.** Tables `users`, `documents`, `user_ai_costs`, plus `extraction_state`, which holds the extracted page text and the extraction lease for each document. `extraction_state` is created automatically on first use.
+- **S3.** Holds the PDF files only.
 
----
+### API surface
 
-## Workflows — Step by Step
-
-### Workflow 1: Uploading a Document
-
-```mermaid
-sequenceDiagram
-    participant You
-    participant App as 🌐 Web App
-    participant Server as 🧠 Server
-    participant S3 as ☁️ Storage
-    participant DB as 🗄️ Database
-    participant AI as 🤖 OpenAI
-
-    You->>App: Drag & drop a PDF
-    App->>Server: Send the file
-    Server->>Server: Check file type & size (≤30 MB)
-    Server->>S3: Save the original file
-    Server->>Server: Extract the text from each page
-    Server->>Server: Split text into small chunks (~1600 chars)
-    Server->>DB: Save the document + pages + chunks
-    Server-->>App: ✅ "Document ready!"
-    Note over Server,AI: In the background...
-    Server->>AI: "Convert each chunk into numbers" (embeddings)
-    AI-->>Server: Vectors
-    Server->>DB: Save the vectors
-```
-
-**Plain English:** You drop a PDF. The server saves it, pulls all the words out, cuts them into bite-sized pieces, and asks the AI to make a "fingerprint" of each piece so it can find them later. Done — ready to chat.
-
----
-
-### Workflow 2: Asking a Question (Text)
-
-```mermaid
-sequenceDiagram
-    participant You
-    participant App as 🌐 Web App
-    participant Server as 🧠 Server
-    participant AI as 🤖 OpenAI
-
-    You->>App: Type "What does page 3 say about apples?"
-    App->>Server: Send question + document ID
-    Server->>Server: Load all pages & chunks into memory
-    Server->>AI: "You are a tutor for THIS document. Question: ..."
-    AI->>Server: "I need to search the doc"
-    Server-->>AI: Top matching chunks
-    AI-->>Server: Answer (word by word, streaming)
-    Server-->>App: Stream words live (SSE)
-    App-->>You: See answer appear letter by letter
-    App-->>You: 📍 Auto-scroll PDF to the cited page
-```
-
-**Plain English:** Your question goes to the AI along with the document. The AI is allowed to use three "tools" — read the outline, read a specific page, or search for keywords. It decides which one to use, finds the answer, and writes it back to you word by word.
-
----
-
-### Workflow 3: Asking a Question (Voice)
-
-```mermaid
-sequenceDiagram
-    participant You
-    participant Mic as 🎙️ Browser Mic
-    participant App as 🌐 Web App
-    participant Server as 🧠 Server
-    participant Whisper as 🤖 Whisper (OpenAI)
-
-    You->>Mic: Click record, speak
-    Mic->>App: Audio blob
-    App->>Server: POST /api/transcribe
-    Server->>Whisper: Transcribe this audio
-    Whisper-->>Server: "What does page 3 say about apples?"
-    Server-->>App: The text
-    App->>App: Auto-send as a chat message
-    Note over App,Server: → continues like Workflow 2
-```
-
-**Plain English:** You hold the record button and talk. The recording is sent to OpenAI's Whisper service, which turns it into text. From there it's just like typing.
-
----
-
-### Workflow 4: Hearing the Tutor Speak
-
-```mermaid
-sequenceDiagram
-    participant App as 🌐 Web App
-    participant Server as 🧠 Server
-    participant TTS as 🔊 OpenAI TTS
-
-    Server->>Server: Cut the reply into sentences as it streams
-    Server->>TTS: Make this sentence sound like speech
-    TTS-->>Server: Audio bytes
-    Server-->>App: `speech-*` SSE events on the same chat stream
-    App-->>App: 🔊 Play each clip in order
-```
-
-**Plain English:** While the answer is still being written, the server slices it sentence by sentence, has OpenAI read each one aloud, and pushes the audio down the same stream as the text — so the browser can start playing before the answer is finished. There is no separate "speak" request.
-
----
-
-### Workflow 5: Quiz / Lesson Modes
-
-The tutor isn't just for Q&A. Three quick-action chips switch its personality:
-
-| Mode | What happens |
+| Route | Purpose |
 |---|---|
-| 💬 **Chat** | Normal Q&A — you ask, it answers |
-| 🧪 **Quiz** | The tutor asks YOU questions about the document and checks your answers |
-| 🎓 **Lesson** | The tutor walks you through the document section by section, like a teacher |
+| `GET /api/auth/google`, `/google/callback`, `POST /api/auth/refresh`, `/logout`, `GET /api/auth/me` | Sign-in and session |
+| `POST /api/documents/upload-url`, `POST /api/documents/register` | Two-step upload through S3 |
+| `GET /api/documents`, `GET` / `DELETE /api/documents/:id` | Library |
+| `GET /api/documents/:id/pages/extract-stream` | Extraction progress (SSE) |
+| `POST /api/documents/:id/pages/prepare`, `POST /api/documents/session/end` | Lesson start and end |
+| `POST /api/chat` | Tutor reply: text deltas, citation, and audio chunks (SSE) |
+| `POST /api/transcribe` | Speech to text |
+| `POST /internal/extraction/run` | Extraction job, called by Cloud Tasks with a worker token |
 
-All three use the same underlying engine — only the instructions to the AI change.
+## Page extraction in detail
 
----
+Extraction is the expensive part of the system, so it is built to be bounded.
 
-## The Two Apps Inside This Project
+1. Registering an upload enqueues one job on Cloud Tasks (or runs it in-process when no queue is configured).
+2. The job takes a **lease** on the document in `extraction_state`. A second job for the same document sees the lease and exits with 200, so Cloud Tasks does not retry it.
+3. The job sends pages to the OCR service, one page per request, with `PAGE_EXTRACTION_CONCURRENCY` requests in flight.
+4. Results are buffered and written to `extraction_state` in batches. The browser follows progress over SSE.
+5. A job stops after `EXTRACTION_JOB_BUDGET_MS` and enqueues a continuation for the remaining pages, which keeps each run under the Cloud Run request timeout.
 
-```
-AI Voice Tutor for Documents/
-│
-├── front-end/    ← The website (what you see in the browser)
-│
-└── back-end/     ← The server (the brain doing the work)
-```
+### Failure handling
 
-You run them **both at the same time**. The website talks to the server over HTTP.
+A failing OCR service must never turn into a storm of requests. Every loop has a limit:
 
----
+| Layer | Limit |
+|---|---|
+| HTTP retry to OCR | Only on 429 (no free instance), at most 3 attempts |
+| Attempts per page | `MAX_PAGE_EXTRACTION_ATTEMPTS` (default 5) |
+| Circuit breaker | After `PAGE_EXTRACTION_BREAKER_FAILURES` (default 8) failures in a row, the remaining pages are marked exhausted |
+| Cloud Tasks | 3 attempts per task |
+| Watcher re-queue | At most 3 times per stream |
+| Browser reconnect | Stops after 8 reconnects with no new page |
 
-## The Tech (In Plain Words)
+### Why the OCR service reads by range
 
-| Layer | Tool | Why it's here |
+PDFium only needs the cross-reference table and the objects of the pages it renders. The service exposes the remote file to PDFium as a seekable stream backed by HTTP `Range` requests (32 KiB blocks with adaptive read-ahead), so reading one page of a 44 MB file transfers 1 to 2 MB. If the server ignores `Range`, it falls back to one full download. Each request logs how many bytes it fetched.
+
+### Reading order
+
+Text lines are grouped into layout regions (PP-DocLayout-S) and the regions are ordered by position, columns first within each row. When the layout model finds too little on a page, which is common on small scans, a geometry fallback splits the page at the gutter between columns. Short row-aligned cells such as word lists and tables stay row by row.
+
+See [`ocr-service/README.md`](ocr-service/README.md) for the service's endpoints and settings.
+
+## Environments and deployment
+
+| | Test | Production |
 |---|---|---|
-| **Website UI** | React 19 + Vite | Modern, fast web framework |
-| **Styling** | Tailwind CSS 4 | Pretty designs without writing CSS files |
-| **State (memory in browser)** | Zustand | Keeps track of your chat, document, voice settings |
-| **Server** | Node.js + Express | Handles HTTP requests |
-| **Language** | TypeScript everywhere | Catches bugs before you run the code |
-| **Database** | PostgreSQL + TypeORM | Stores documents and chunks |
-| **File storage** | S3-compatible (AWS / R2 / MinIO) | Stores the actual PDF files |
-| **AI brain** | OpenAI (chat + embeddings) | Understands and answers questions |
-| **Speech-to-text** | OpenAI Whisper | Turns your voice into text |
-| **Text-to-speech** | OpenAI TTS | Turns answers into voice |
-| **PDF parsing** | `pdfjs-dist` | Pulls text out of PDFs |
-| **Live streaming** | Server-Sent Events (SSE) | Sends the answer word-by-word as it's written |
+| Frontend | Vercel, <https://ai-voice-tutor-for-documents.vercel.app> | Cloud Run `ai-sensei-frontend` (europe-west1), <https://ai.nipporia.com> |
+| Backend | Cloud Run `ai-sensei-backend-test` (asia-northeast1) | Cloud Run `ai-sensei-backend` (europe-west1), <https://ai-api.nipporia.com> |
+| OCR | Cloud Run `ocr-service-test` (asia-northeast1) | Cloud Run `ocr-service` (asia-northeast1) |
+| Queue | `ocr-extraction` (asia-northeast1) | `ocr-extraction` (europe-west1) |
+| S3 bucket | `ai-sensei-testing` | `ai-sensei-production` |
+| Deploys from | branch `main` | branch `production` |
 
----
+All Google Cloud resources live in one project.
 
-## Project Structure
+### Release flow
 
-```text
-.
-├── back-end/                              The server (Clean Architecture)
-│   └── src/
-│       ├── domain/         ← Pure business rules (no frameworks)
-│       │   ├── entities/                  Document, Chat — "what is a document?"
-│       │   ├── repositories/              "What can we do with documents?" (interfaces)
-│       │   ├── services/                  "What can AI do?" (interfaces)
-│       │   └── errors/                    Custom error types
-│       │
-│       ├── application/    ← The "use cases" — one file per feature
-│       │   ├── use-cases/                 chat, documents, speech, transcription
-│       │   ├── services/                  Helpers like chunking and retrieval
-│       │   └── dto/                       Request/response shapes
-│       │
-│       ├── infrastructure/ ← The actual tech (Express, OpenAI, S3, Postgres)
-│       │   ├── http/                      The web server itself
-│       │   ├── database/                  TypeORM setup & migrations
-│       │   └── services/                  Real implementations (OpenAI, S3 adapters)
-│       │
-│       ├── config/                        Reads .env file
-│       ├── container.ts                   Wires everything together
-│       └── main.ts                        Starts the server
-│
-├── front-end/                             The website
-│   └── src/
-│       ├── components/    ← The visual building blocks
-│       ├── services/      ← Talks to the back end (chatApi, documentsApi, …)
-│       ├── store/         ← In-browser memory (Zustand)
-│       └── App.tsx        ← The root of the website
-│
-├── package.json           ← One command runs both apps
-└── README.md              ← You are here 👋
+```
+feature branch ──PR──▶ main ──────────▶ test environment
+                         │
+                         └──PR──▶ production ──▶ production environment
 ```
 
-> **Clean Architecture in 10 seconds:** the inner layers (domain, application) don't know the outer layers exist. That means you could swap PostgreSQL for MongoDB, or OpenAI for another provider, without changing your business logic. The cost is more folders. The benefit is you can test everything without spinning up a database.
+1. Merge a pull request into `main`. The test backend and test OCR service are rebuilt when their folders change, and Vercel rebuilds the test frontend.
+2. Check the change on the test site.
+3. Open a pull request from `main` into `production` and merge it. The production backend, frontend and OCR service are rebuilt when their folders change.
 
----
+Never commit directly to `production`; it should only ever receive merges from `main`.
 
-## Setup — From Zero to Running
+### Build definitions
 
-### 1. What You Need First
-
-- **Node.js** version 20.19 or newer
-- **PostgreSQL** running somewhere (locally or in the cloud)
-- An **S3 bucket** (AWS S3, Cloudflare R2, or MinIO all work)
-- An **OpenAI API key** — *optional* (without it, the app runs in demo mode)
-
-### 2. Install Both Apps
-
-```bash
-npm --prefix front-end install
-npm --prefix back-end install
-```
-
-### 3. Create Your `.env` Files
-
-```bash
-cp front-end/.env.example front-end/.env
-cp back-end/.env.example back-end/.env
-```
-
-Open `back-end/.env` and fill it in:
-
-```text
-DATABASE_URL=postgres://tutor:tutor@localhost:5432/ai_voice_tutor
-S3_BUCKET=your-bucket-name
-S3_REGION=us-east-1
-S3_ACCESS_KEY_ID=your-access-key
-S3_SECRET_ACCESS_KEY=your-secret-key
-OPENAI_API_KEY=your-openai-key            # optional — demo mode works without it
-DB_SYNCHRONIZE=true                       # OK for development; use migrations in prod
-```
-
----
-
-## Running the App
-
-From the project root, one command starts everything:
-
-```bash
-npm run dev
-```
-
-Or run them separately in two terminals:
-
-```bash
-npm --prefix back-end run dev          # Terminal 1
-npm --prefix front-end run dev         # Terminal 2
-```
-
-Then open:
-
-- 🌐 Website: **http://localhost:5173**
-- 🧠 API:    **http://localhost:5000**
-
-### Useful Scripts
-
-```bash
-# Front end
-npm --prefix front-end run build
-npm --prefix front-end run lint
-npm --prefix front-end run typecheck
-
-# Back end
-npm --prefix back-end run build
-npm --prefix back-end run typecheck
-npm --prefix back-end run migration:generate
-npm --prefix back-end run migration:run
-npm --prefix back-end run migration:revert
-```
-
----
-
-## How the AI Tutor Thinks (For the Curious)
-
-The tutor is **not** a single prompt. It's a small **agent loop** — meaning the AI can take multiple steps and use "tools" to read the document. Here's what happens behind the scenes when you ask a question:
-
-```mermaid
-flowchart TD
-    Start([Question arrives]) --> Validate{Document exists?}
-    Validate -- No --> Error1[Return 404]
-    Validate -- Yes --> Load[Load all pages + chunks into memory]
-    Load --> Trim[Trim chat history to last 10 turns]
-    Trim --> Open[Open SSE stream to browser]
-    Open --> Loop{Ask OpenAI}
-    Loop -- "Wants to use a tool" --> Tool[Run tool locally:<br/>get_outline<br/>get_page<br/>search_document]
-    Tool --> Loop
-    Loop -- "Final answer" --> Stream[Stream words to browser]
-    Stream --> Cite[Find cited page number]
-    Cite --> Done([Send 'done' event])
-```
-
-**Key tricks:**
-
-1. **AbortController** — if you close the browser tab, the abort signal travels all the way to OpenAI so you don't keep paying for tokens you won't read.
-2. **History trimming** — only the last 10 turns are sent, each capped at 4000 chars, so the prompt size is predictable.
-3. **Per-output buffering** — the model can emit several message items in one response (interim restatement + final). The code groups tokens by `output_index` to avoid duplicating text.
-4. **Citation picking** — after the answer is done, the code scans for `"page N"` mentions and emits that as a `meta` event so the PDF viewer can scroll to the right page.
-5. **Demo mode** — no API key? The tutor returns a canned answer using the first chunk of the document. The app stays usable.
-6. **Save cost mode** — a toggle that switches to a cheaper model with shorter history and lower reasoning effort.
-
----
-
-## How the App Finds the Right Answer (RAG, Explained Simply)
-
-**RAG** = **R**etrieval-**A**ugmented **G**eneration. In normal English: *"Look up the relevant bits of the document first, THEN ask the AI."*
-
-### The 3-Step RAG Recipe
-
-```mermaid
-flowchart LR
-    Q[Your question] --> E[Turn it into a vector<br/>'fingerprint']
-    E --> M[Compare with every chunk's<br/>fingerprint in the DB]
-    M --> T[Take top 6 most similar chunks]
-    T --> P[Send chunks + question to OpenAI]
-    P --> A[Answer]
-```
-
-### How Chunks Are Made
-
-1. **Extract** all text from the PDF (one page at a time).
-2. **Split** each page into ~1600-character chunks with ~220 characters of overlap. Overlap prevents losing context at the cut point.
-3. **Save** each chunk with its page number so we can cite it later.
-
-### How Search Works (Hybrid Scoring)
-
-For every chunk we compute:
-
-- **Keyword score** — how many times your question's words appear in the chunk
-- **Vector score** — how "semantically similar" the chunk is to your question (using embeddings)
-
-Then: `final_score = keyword_score + vector_score × 2`
-
-This is **hybrid retrieval**. If the embeddings haven't been computed yet (they're done in the background), search falls back gracefully to keywords only.
-
-### Why "Agentic" Instead of Classic RAG?
-
-Most apps do this once: grab top-k chunks, jam them into the prompt, get an answer. This app is smarter — the AI gets **three tools** and decides:
-
-- 📋 **`get_outline`** — "Show me the table of contents."
-- 📄 **`get_page(N)`** — "Give me page 5 in full."
-- 🔍 **`search_document(q)`** — "Find chunks about X."
-
-So for short docs it reads pages directly; for long docs it searches. Same engine, different strategy per document.
-
-> **Why JSONB instead of pgvector?** Embeddings are stored as JSON in Postgres and ranked in Node memory. This avoids requiring the `pgvector` extension, so you can deploy on any Postgres host. The trade-off: it won't scale past tens of thousands of chunks per document. Fine for an MVP.
-
----
-
-## API Reference
-
-All endpoints live under `/api` (except `/health`).
-
-| Method   | Path                       | What it does                              |
-| -------- | -------------------------- | ----------------------------------------- |
-| `GET`    | `/health`                  | Is the server alive? Returns `{status:"ok"}` |
-| `GET`    | `/api/documents`           | List your documents                       |
-| `POST`   | `/api/documents/upload-url`| Get a presigned S3 `PUT` URL for a new upload |
-| `POST`   | `/api/documents/register`  | Register a file the browser PUT to S3     |
-| `GET`    | `/api/documents/:id`       | Get a document + a signed URL to its PDF  |
-| `DELETE` | `/api/documents/:id`       | Delete a document and its file            |
-| `POST`   | `/api/chat`                | Ask a question — streams the answer (SSE) |
-| `POST`   | `/api/transcribe`          | Turn audio into text                      |
-
-### Example: `POST /api/chat`
-
-**Request body:**
-
-```json
-{
-  "documentId": "uuid-of-your-document",
-  "message": "What does the author say about apples?",
-  "language": "en",
-  "messages": [
-    { "role": "user", "content": "Earlier question..." },
-    { "role": "assistant", "content": "Earlier answer..." }
-  ],
-  "saveCost": false
-}
-```
-
-**Response:** `text/event-stream`. You'll receive a stream of events:
-
-| Event | Payload | Meaning |
+| File | Builds | Trigger watches |
 |---|---|---|
-| `meta` | `{ reference: null }` | Start of stream — clear any old citation |
-| `delta` | `{ text: "..." }` | A piece of the answer (token) |
-| `meta` | `{ reference: { pageNumber } }` | Cited page found — UI should scroll |
-| `done` | `{}` | Answer complete |
-| `error` | `{ error: "..." }` | Something failed mid-stream |
+| [`deploy/cloudbuild.backend.yaml`](deploy/cloudbuild.backend.yaml) | `back-end/` | `back-end/**` |
+| [`deploy/cloudbuild.frontend.yaml`](deploy/cloudbuild.frontend.yaml) | `front-end/` (production only) | `front-end/**` |
+| [`deploy/cloudbuild.ocr.yaml`](deploy/cloudbuild.ocr.yaml) | `ocr-service/` | `ocr-service/**` |
 
----
+Each build pushes an image tagged with the commit and runs `gcloud run services update --image`. That command changes the image only: environment variables, secrets and scaling are configured on the Cloud Run service and survive every deploy. To change a setting, change it on the service, not in this repository.
 
-## Database Tables
+The frontend image bakes the API address in at build time (`_VITE_API_BASE_URL`), which is why the test and production frontends are separate builds.
 
-```mermaid
-erDiagram
-    DOCUMENTS ||--o{ DOCUMENT_PAGES : "has"
-    DOCUMENTS ||--o{ DOCUMENT_CHUNKS : "has"
+## Cost controls
 
-    DOCUMENTS {
-        uuid id PK
-        text title
-        text file_name
-        varchar mime_type
-        varchar file_type "pdf | text | markdown"
-        bigint file_size
-        varchar status "ready | failed"
-        int page_count
-        text storage_path "S3 key"
-        timestamptz created_at
-        timestamptz updated_at
-        text error
-    }
+The services are set up to cost nothing while idle.
 
-    DOCUMENT_PAGES {
-        uuid id PK
-        uuid document_id FK
-        int page_number
-        text text
-    }
+- **Scale to zero.** Every Cloud Run service has a minimum of 0 instances. The first request after an idle period waits for a cold start (about 10 seconds for the backend, one to two minutes for OCR).
+- **OCR is capped** at 5 instances, 1 request per instance, 2 vCPU and 4 GiB, with CPU allocated only while a request is being handled.
+- **The OCR service is not open.** It requires a shared token (`OCR_AUTH_TOKEN` on the service, `OCR_SERVICE_TOKEN` on the backend) and only fetches from hosts listed in `OCR_ALLOWED_URL_HOSTS`.
+- **S3 egress is small** because of range reads, and page text lives in PostgreSQL rather than in S3 objects that would be polled.
+- **Budgets with email alerts** exist on both the Google Cloud billing account and the AWS account.
 
-    DOCUMENT_CHUNKS {
-        uuid id PK
-        uuid document_id FK
-        int page_number
-        int chunk_index
-        text text
-        jsonb embedding "vector or null"
-    }
-```
+## Run it locally
 
-- Delete a document → its pages and chunks delete automatically (`ON DELETE CASCADE`).
-- `storage_path` is the S3 object key, never a URL — the server streams the file so your credentials don't leak.
-- `embedding: null` is a valid state — it means the background job hasn't run yet. Search still works via keywords.
-
----
-
-## Deployment
-
-The back end ships with a `Dockerfile`:
+Requirements: Node 22+, Python 3.12 or 3.13, a PostgreSQL database, an S3 bucket, an OpenAI API key and a Google OAuth client.
 
 ```bash
-docker build -t ai-voice-tutor-backend ./back-end
-docker run --env-file ./back-end/.env -p 5000:5000 ai-voice-tutor-backend
+# 1. Backend
+cd back-end
+cp .env.example .env        # fill in the values
+npm install
+npm run dev                 # http://localhost:5000
+
+# 2. Frontend
+cd front-end
+npm install
+VITE_API_BASE_URL=http://localhost:5000 npm run dev   # http://localhost:5173
+
+# 3. OCR service
+cd ocr-service
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt functions-framework
+functions-framework --target ocr --port 8080
 ```
 
-For production:
+Point the backend at the local OCR service with `OCR_SERVICE_URL=http://localhost:8080`. Leave `GCP_TASKS_QUEUE` empty and extraction runs inside the backend process, with no Cloud Tasks needed.
 
-- Use **TypeORM migrations** (`npm run migration:run`) instead of `DB_SYNCHRONIZE=true` — otherwise schema changes happen automatically and can erase data.
-- Set `OPENAI_API_KEY` as a real secret (don't commit it).
-- Put a reverse proxy (nginx/Caddy) in front of the Node server.
+The OCR service must be able to reach the PDF through the presigned URL, so the bucket has to be a real one (or an S3-compatible server that supports `Range`).
 
----
+`npm run dev` at the repository root starts the backend and the frontend together (needs bash). Add `http://localhost:5173` to `CORS_ORIGINS` in `back-end/.env`.
 
-## Common Questions
+## Configuration
 
-**Q: Will the tutor answer from the internet?**
-No. By design it only uses the document you uploaded. If the answer isn't in the file, it will say so.
+Every setting is documented in [`back-end/.env.example`](back-end/.env.example). The groups:
 
-**Q: Do I really need an OpenAI API key?**
-No — there's a demo mode that returns canned answers. But for real Q&A, voice in (Whisper), and voice out (TTS), you need a key.
+| Group | Main settings |
+|---|---|
+| Server | `NODE_ENV`, `PORT`, `CORS_ORIGINS`, `FRONTEND_URL`, `COOKIE_SAME_SITE` |
+| Database | `DATABASE_URL`, `DB_SYNCHRONIZE` |
+| Storage | `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
+| OpenAI | `OPENAI_API_KEY`, `OPENAI_TUTOR_MODEL`, `OPENAI_TRANSCRIBE_MODEL`, `OPENAI_SPEECH_MODEL`, `OPENAI_SPEECH_VOICE` |
+| Auth | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` |
+| OCR client | `OCR_SERVICE_URL`, `OCR_SERVICE_TOKEN`, `OCR_SERVICE_TIMEOUT_MS`, `OCR_SERVICE_MAX_ATTEMPTS` |
+| Extraction | `PAGE_EXTRACTION_CONCURRENCY`, `MAX_PAGE_EXTRACTION_ATTEMPTS`, `PAGE_EXTRACTION_BREAKER_FAILURES`, `EXTRACTION_JOB_BUDGET_MS` |
+| Queue | `GCP_PROJECT_ID`, `GCP_TASKS_LOCATION`, `GCP_TASKS_QUEUE`, `EXTRACTION_WORKER_URL`, `EXTRACTION_WORKER_TOKEN` |
 
-**Q: How big can my PDF be?**
-30 MB max. Larger files are rejected.
+Two settings differ between environments for a reason:
 
-**Q: Can I use a different AI provider?**
-Yes, but you'd write a new adapter. The `domain` layer doesn't know about OpenAI — only `infrastructure/services/ai/` does. Swap that out and you're good.
+- **`COOKIE_SAME_SITE`** is `lax` in production, where the site and the API share a domain. The test environment needs `none`, because its frontend (`vercel.app`) and API (`run.app`) are on different sites.
+- **`OCR_SERVICE_TIMEOUT_MS`** must stay below the OCR service's Cloud Run request timeout, so that the service, not the client, decides a page has failed.
 
-**Q: Where does the recorded audio go?**
-Straight to OpenAI's Whisper API for transcription. It isn't stored on the server.
+The frontend has one build-time setting, `VITE_API_BASE_URL`.
 
-**Q: Can I run this 100% offline?**
-The app starts and runs in demo mode without OpenAI. But you'll lose: real AI answers, voice input, and voice output.
+No secret belongs in this repository. It is public.
 
-**Q: Why do uploads finish quickly but search feels weak at first?**
-Embeddings are computed in the background after upload. Until they're ready, search runs on keywords only. Refresh in ~30 seconds for full hybrid search.
+## Tests
 
----
+```bash
+cd back-end  && npm run typecheck && npm test      # retry limits, circuit breaker, Postgres state store
+cd front-end && npm run typecheck && npm run lint
+cd ocr-service && python -m unittest discover tests  # column and reading-order fallback
+```
 
-*Made with Clean Architecture, a love for documents, and a strong belief that AI should cite its sources.*
+The backend tests need no external services: the Postgres store runs against PGlite, an in-process PostgreSQL.
+
+## Operations
+
+**Stop extraction immediately** (for example if costs look wrong):
+
+```bash
+gcloud tasks queues pause ocr-extraction --location europe-west1
+```
+
+**Roll a service back** to an earlier revision:
+
+```bash
+gcloud run revisions list --service ai-sensei-backend --region europe-west1
+gcloud run services update-traffic ai-sensei-backend --region europe-west1 --to-revisions REVISION=100
+```
+
+**Read what one extraction did.** The backend logs every job with the document id; the OCR service logs one line per request with the pages, the duration and the bytes fetched from S3.
+
+**Rotate the OCR token.** Set a new value as `OCR_AUTH_TOKEN` on the OCR service and as `OCR_SERVICE_TOKEN` on the backend. Update the backend first if you want no failed requests in between; the old backend value is rejected as soon as the OCR service changes.
+
+## Known limitations
+
+- **Small scans lose detail.** Pages are rendered at 150 dpi; on small-format scans, kanji with furigana are often dropped.
+- **Complex layouts.** Two tables side by side and pages mixing graphics with text can still be read row by row.
+- **Extraction speed.** A 135-page scan takes about 15 minutes. When the job budget runs out, up to 5 in-flight pages are processed again by the next job.
+- **Arabic OCR** downloads its model the first time a new OCR instance needs it, which slows that first document.
+- **Cold starts.** Scaling to zero keeps idle cost at nothing but makes the first request slow.
