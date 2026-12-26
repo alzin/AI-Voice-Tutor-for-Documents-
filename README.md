@@ -165,6 +165,8 @@ The frontend image bakes the API address in at build time (`_VITE_API_BASE_URL`)
 The services are set up to cost nothing while idle.
 
 - **Scale to zero.** Every Cloud Run service has a minimum of 0 instances. The first request after an idle period waits for a cold start (about 10 seconds for the backend, one to two minutes for OCR).
+- **The backend shares instances.** It is sized for 1 GiB of memory and up to 80 requests per instance, so a handful of open progress streams no longer start one instance each.
+- **Upload compression is bounded.** Registering an upload shrinks the PDF with Ghostscript. The file is streamed to a temporary file and back (never held in memory), one compression runs at a time per instance, and files above `PDF_COMPRESSION_MAX_BYTES` (60 MB by default) are stored as uploaded. On Cloud Run temporary files count as memory: a 45 MB PDF peaks at about 460 MB, which is why the backend needs 1 GiB.
 - **OCR is capped** at 5 instances, 1 request per instance, 2 vCPU and 4 GiB, with CPU allocated only while a request is being handled.
 - **The OCR service is not open.** It requires a shared token (`OCR_AUTH_TOKEN` on the service, `OCR_SERVICE_TOKEN` on the backend) and only fetches from hosts listed in `OCR_ALLOWED_URL_HOSTS`.
 - **S3 egress is small** because of range reads, and page text lives in PostgreSQL rather than in S3 objects that would be polled.

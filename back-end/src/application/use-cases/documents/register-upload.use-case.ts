@@ -100,18 +100,27 @@ export class RegisterUploadUseCase {
     const log = this.logger.scope("upload");
 
     try {
-      const stored = await this.storage.get(key);
-      if (!stored) return uploadedSize;
+      const result = await this.compressor.compress({
+        bytes: uploadedSize,
+        saveTo: (path) => this.storage.downloadToFile(key, path)
+      });
+      try {
+        if (!result.compressed || !result.outputPath) return uploadedSize;
 
-      const result = await this.compressor.compress(stored.body);
-      if (!result.compressed) return uploadedSize;
-
-      await this.storage.put({ key, body: result.body, contentType });
-      log.info(
-        `replaced ${key} with compressed copy · ` +
-        `${result.bytesBefore} → ${result.bytesAfter} bytes`
-      );
-      return result.bytesAfter;
+        await this.storage.putFile({
+          key,
+          path: result.outputPath,
+          size: result.bytesAfter,
+          contentType
+        });
+        log.info(
+          `replaced ${key} with compressed copy · ` +
+          `${result.bytesBefore} → ${result.bytesAfter} bytes`
+        );
+        return result.bytesAfter;
+      } finally {
+        await result.dispose();
+      }
     } catch (error) {
       log.warn(
         `compression step skipped for ${key} — ` +

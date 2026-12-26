@@ -6,11 +6,15 @@ import {
   S3Client
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { createReadStream, createWriteStream } from "node:fs";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { PreconditionFailedError, UpstreamError } from "@/domain/errors/app-error";
 import type {
   FileStorage,
   PresignGetOptions,
   RetrievedFile,
+  StoredFileFromDisk,
   StoredFileInput,
   StoredFileMetadata
 } from "@/domain/services/file-storage";
@@ -134,6 +138,44 @@ export class S3FileStorage implements FileStorage {
     }
   }
 
+
+  async downloadToFile(key: string, path: string): Promise<boolean> {
+    try {
+      const response = await this.client.send(
+        new GetObjectCommand({ Bucket: this.config.S3_BUCKET, Key: key })
+      );
+      if (!response.Body) {
+        return false;
+      }
+      await pipeline(response.Body as Readable, createWriteStream(path));
+      return true;
+    } catch (error) {
+      if (isNotFound(error)) {
+        return false;
+      }
+      throw new UpstreamError(
+        `Failed to read the document file: ${describe(error)}`
+      );
+    }
+  }
+
+  async putFile(input: StoredFileFromDisk): Promise<void> {
+    try {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.config.S3_BUCKET,
+          Key: input.key,
+          Body: createReadStream(input.path),
+          ContentLength: input.size,
+          ContentType: input.contentType
+        })
+      );
+    } catch (error) {
+      throw new UpstreamError(
+        `Failed to store the document file: ${describe(error)}`
+      );
+    }
+  }
 
   async presignGet(key: string, options: PresignGetOptions = {}): Promise<string> {
     const ttl = options.expiresInSeconds ?? DEFAULT_PRESIGN_TTL_SECONDS;

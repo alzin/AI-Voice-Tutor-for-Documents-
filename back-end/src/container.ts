@@ -186,6 +186,7 @@ export async function buildContainer(): Promise<Container> {
   const pdfCompressor = new GhostscriptPdfCompressor(pdfPageCounter, logger, {
     enabled: ENV_CONFIG.PDF_COMPRESSION_ENABLED,
     minBytes: ENV_CONFIG.PDF_COMPRESSION_MIN_BYTES,
+    maxBytes: ENV_CONFIG.PDF_COMPRESSION_MAX_BYTES,
     preset: ENV_CONFIG.PDF_COMPRESSION_PRESET,
     minGain: ENV_CONFIG.PDF_COMPRESSION_MIN_GAIN,
     timeoutMs: ENV_CONFIG.PDF_COMPRESSION_TIMEOUT_MS
